@@ -39,6 +39,64 @@ export class copyLinkLib extends PDFPlusLibSubmodule {
         return { page: pageNumber };
     }
 
+    /**
+     * The text ranges that a selection covers on each page of its viewer, in page order.
+     * Unlike `getPageAndTextRangeFromSelection`, this also works for selections across pages.
+     */
+    getTextRangesFromSelection(selection: Selection) {
+        const range = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+        if (!range || range.collapsed) return null;
+
+        const child = this.lib.getPDFViewerChildAssociatedWithNode(range.startContainer)
+            ?? this.lib.getPDFViewerChildAssociatedWithNode(range.endContainer);
+        if (!child) return null;
+
+        const ranges: { page: number, beginIndex: number, beginOffset: number, endIndex: number, endOffset: number }[] = [];
+        for (let page = 1; page <= child.pdfViewer.pagesCount; page++) {
+            const pageEl = child.getPage(page)?.div;
+            if (!pageEl || !range.intersectsNode(pageEl)) continue;
+            const textRange = this.getTextRangeOnPage(pageEl, range);
+            if (textRange) ranges.push({ page, ...textRange });
+        }
+
+        return { child, ranges };
+    }
+
+    /** The part of `range` inside the text layer of `pageEl`, as text-layer node index + offset; `range` may extend beyond the page. */
+    getTextRangeOnPage(pageEl: HTMLElement, range: Range) {
+        const nodes = Array.from(pageEl.querySelectorAll<HTMLElement>('.textLayerNode[data-idx]'))
+            .filter((node) => range.intersectsNode(node));
+
+        const offsetOf = (node: HTMLElement, container: Node, offset: number) => {
+            const r = node.doc.createRange();
+            r.setStart(node, 0);
+            r.setEnd(container, offset);
+            return r.toString().length;
+        };
+        const beginOffsetIn = (node: HTMLElement) => node.contains(range.startContainer) ? offsetOf(node, range.startContainer, range.startOffset) : 0;
+        const endOffsetIn = (node: HTMLElement) => node.contains(range.endContainer) ? offsetOf(node, range.endContainer, range.endOffset) : (node.textContent ?? '').length;
+
+        // Drop nodes the range only touches at an edge, e.g. when it ends at the very start of the next page.
+        while (nodes.length && beginOffsetIn(nodes[0]) >= (nodes[0].textContent ?? '').length) nodes.shift();
+        while (nodes.length && endOffsetIn(nodes[nodes.length - 1]) === 0) nodes.pop();
+        if (!nodes.length) return null;
+
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        return {
+            beginIndex: +first.dataset.idx! - this.plugin.textDivFirstIdx,
+            beginOffset: beginOffsetIn(first),
+            endIndex: +last.dataset.idx! - this.plugin.textDivFirstIdx,
+            endOffset: endOffsetIn(last),
+        };
+    }
+
+    /** Whether the selection's text spans more than one page. */
+    selectionSpansPages(selection: Selection) {
+        const result = this.getTextRangesFromSelection(selection);
+        return !!result && result.ranges.length > 1;
+    }
+
     // The same as getTextSelectionRangeStr in Obsidian's app.js, but returns an object instead of a string.
     getTextSelectionRange(pageEl: HTMLElement, range: Range) {
         if (range && !range.collapsed) {
@@ -309,6 +367,16 @@ export class copyLinkLib extends PDFPlusLibSubmodule {
             return true;
         }
 
+        // A link can only point into one page, so selections across pages can't be linked to.
+        const selection = activeWindow.getSelection();
+        if (!checking && selection && this.selectionSpansPages(selection)) {
+            const child = this.lib.getPDFViewerChildFromSelection(selection);
+            const palette = child && this.lib.getColorPaletteFromChild(child);
+            const message = 'A link can only point into one page. To highlight text across pages, turn on writing highlights into the file.';
+            palette?.setStatus('Selection spans pages', 4000);
+            new Notice(`${this.plugin.manifest.name}: ${message}`);
+        }
+
         return false;
     }
 
@@ -383,10 +451,13 @@ export class copyLinkLib extends PDFPlusLibSubmodule {
                 colorName
             )
                 .then((result) => {
-                    if (!result) return;
+                    if (!result?.annotationID || !result.file) {
+                        palette?.setStatus('Nothing was highlighted', this.statusDurationMs);
+                        return;
+                    }
 
+                    // Across pages, there is one annotation per page; the link points to the first one.
                     const { child, file, page, annotationID, rects } = result;
-                    if (!annotationID || !file) return;
 
                     setTimeout(() => {
                         // After the file modification, the PDF viewer DOM is reloaded, so we need to 

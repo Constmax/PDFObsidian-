@@ -514,8 +514,11 @@ export class PDFPlusContextMenu extends PDFPlusMenu {
         if (selectedText) {
             // copy with custom formats //
 
-            if (selectedText && selection && child.palette) {
-                if (isVisible('selection')) {
+            // Links can only point into one page, but in-file highlights can span pages.
+            const spansPages = !selection && !!selectionObj && lib.copyLink.selectionSpansPages(selectionObj);
+
+            if (selectedText && (selection || spansPages) && child.palette) {
+                if (selection && isVisible('selection')) {
                     PDFPlusProductMenuComponent
                         .create(this, child.palette)
                         .setSection('selection', 'Copy link to selection', 'lucide-copy')

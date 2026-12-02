@@ -4,50 +4,56 @@ import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNull, PDFNumb
 import { PDFPlusLibSubmodule } from 'lib/submodule';
 import { formatAnnotationID, getBorderRadius, hexToRgb } from 'utils';
 import { DestArray } from 'typings';
-import { IPdfIo, TextMarkupAnnotationSubtype } from '.';
+import { AnnotationPart, IPdfIo, TextMarkupAnnotationSubtype } from '.';
 import { RotatedRect, boundingRect, corners, rotate } from '../rotation';
 
 
 export class PdfLibIO extends PDFPlusLibSubmodule implements IPdfIo {
 
     async addTextMarkupAnnotation(file: TFile, pageNumber: number, rects: RotatedRect[], subtype: TextMarkupAnnotationSubtype, colorName?: string, contents?: string) {
+        const [annotationID] = await this.addTextMarkupAnnotations(file, [{ page: pageNumber, rects }], subtype, colorName, contents);
+        return annotationID;
+    }
+
+    async addTextMarkupAnnotations(file: TFile, parts: AnnotationPart[], subtype: TextMarkupAnnotationSubtype, colorName?: string, contents?: string) {
         if (!this.plugin.settings.author) {
             throw new Error('The annotation author is not set. Please set it in the plugin settings.');
         }
 
         return await this.process(file, (pdfDoc) => {
-            const page = pdfDoc.getPage(pageNumber - 1);
             const { r, g, b } = this.plugin.domManager.getRgb(colorName);
             const color = [r / 255, g / 255, b / 255];
             const opacity = this.plugin.settings.writeHighlightToFileOpacity;
             const borderRadius = getBorderRadius();
             const geometry = this.lib.highlight.geometry;
 
-            // Since pdf-lib does not provide a high-level API to add annotation to a PDF file,
-            // we have to interact with some low-level objects.
-            // Note that pdf-lib has functions like drawRectangle, but it does not produce referenceable annotations.
-            // For the meaning of each entry, refer to the PDF specification:
-            // - 12.5.2 "Annotation Dictionaries", 
-            // - 12.5.6.2 "Markup Annotations" and 
-            // - 12.5.6.10 "Text Markup Annotations".
-            const ref = this.addAnnotation(page, {
-                Subtype: subtype,
-                Rect: boundingRect(rects),
-                QuadPoints: geometry.rectsToQuadPoints(rects),
-                // For Contents & T, make sure to pass a PDFString, not a raw string!!
-                // https://github.com/Hopding/pdf-lib/issues/555#issuecomment-670243166
-                Contents: PDFHexString.fromText(contents ?? ''),
-                M: PDFString.fromDate(new Date()),
-                T: PDFHexString.fromText(this.plugin.settings.author),
-                CA: subtype === 'Highlight' ? opacity : 1.0,
-                Border: subtype === 'Highlight' ? [borderRadius, borderRadius, 0] : undefined,
-                C: color,
-                // pdf.js draws text markups from the bounding boxes of the quads, so tilted ones need their own appearance
-                AP: rects.some((rect) => rect.angle) ? this.addTiltedAppearance(pdfDoc, subtype, rects, color, opacity) : undefined,
-            });
+            return parts.map(({ page: pageNumber, rects }) => {
+                const page = pdfDoc.getPage(pageNumber - 1);
+                // Since pdf-lib does not provide a high-level API to add annotation to a PDF file,
+                // we have to interact with some low-level objects.
+                // Note that pdf-lib has functions like drawRectangle, but it does not produce referenceable annotations.
+                // For the meaning of each entry, refer to the PDF specification:
+                // - 12.5.2 "Annotation Dictionaries", 
+                // - 12.5.6.2 "Markup Annotations" and 
+                // - 12.5.6.10 "Text Markup Annotations".
+                const ref = this.addAnnotation(page, {
+                    Subtype: subtype,
+                    Rect: boundingRect(rects),
+                    QuadPoints: geometry.rectsToQuadPoints(rects),
+                    // For Contents & T, make sure to pass a PDFString, not a raw string!!
+                    // https://github.com/Hopding/pdf-lib/issues/555#issuecomment-670243166
+                    Contents: PDFHexString.fromText(contents ?? ''),
+                    M: PDFString.fromDate(new Date()),
+                    T: PDFHexString.fromText(this.plugin.settings.author),
+                    CA: subtype === 'Highlight' ? opacity : 1.0,
+                    Border: subtype === 'Highlight' ? [borderRadius, borderRadius, 0] : undefined,
+                    C: color,
+                    // pdf.js draws text markups from the bounding boxes of the quads, so tilted ones need their own appearance
+                    AP: rects.some((rect) => rect.angle) ? this.addTiltedAppearance(pdfDoc, subtype, rects, color, opacity) : undefined,
+                });
 
-            const annotationID = formatAnnotationID(ref.objectNumber, ref.generationNumber);
-            return annotationID;
+                return formatAnnotationID(ref.objectNumber, ref.generationNumber);
+            });
         });
     }
     
@@ -55,33 +61,40 @@ export class PdfLibIO extends PDFPlusLibSubmodule implements IPdfIo {
         return await this.addTextMarkupAnnotation(file, pageNumber, rects, 'Highlight', colorName, contents);
     }
 
-    async addLinkAnnotation(file: TFile, pageNumber: number, rects: RotatedRect[], dest: DestArray | string, colorName?: string, contents?: string) {
+    async addLinkAnnotation(file: TFile, pageNumber: number, rects: RotatedRect[], dest: DestArray | string) {
+        const [annotationID] = await this.addLinkAnnotations(file, [{ page: pageNumber, rects }], dest);
+        return annotationID;
+    }
+
+    async addLinkAnnotations(file: TFile, parts: AnnotationPart[], dest: DestArray | string) {
         return await this.process(file, (pdfDoc) => {
-            const page = pdfDoc.getPage(pageNumber - 1);
             const rgb = hexToRgb(this.plugin.settings.pdfLinkColor);
             const { r, g, b } = rgb ?? { r: 0, g: 0, b: 0 };
             const geometry = this.lib.highlight.geometry;
 
-            let Dest;
-            if (typeof dest === 'string') {
-                Dest = PDFString.of(dest);
-            } else {
-                const targetPageRef = pdfDoc.getPage(dest[0]).ref;
-                Dest = [targetPageRef, dest[1], ...dest.slice(2).map((num: number | null): PDFNumber | typeof PDFNull => typeof num === 'number' ? PDFNumber.of(num) : PDFNull)];
-            }
+            return parts.map(({ page: pageNumber, rects }) => {
+                const page = pdfDoc.getPage(pageNumber - 1);
 
-            const ref = this.addAnnotation(page, {
-                Subtype: 'Link',
-                Rect: boundingRect(rects),
-                QuadPoints: geometry.rectsToQuadPoints(rects),
-                Dest,
-                M: PDFString.fromDate(new Date()),
-                Border: [0, 0, this.plugin.settings.pdfLinkBorder ? 1 : 0],
-                C: [r / 255, g / 255, b / 255],
+                let Dest;
+                if (typeof dest === 'string') {
+                    Dest = PDFString.of(dest);
+                } else {
+                    const targetPageRef = pdfDoc.getPage(dest[0]).ref;
+                    Dest = [targetPageRef, dest[1], ...dest.slice(2).map((num: number | null): PDFNumber | typeof PDFNull => typeof num === 'number' ? PDFNumber.of(num) : PDFNull)];
+                }
+
+                const ref = this.addAnnotation(page, {
+                    Subtype: 'Link',
+                    Rect: boundingRect(rects),
+                    QuadPoints: geometry.rectsToQuadPoints(rects),
+                    Dest,
+                    M: PDFString.fromDate(new Date()),
+                    Border: [0, 0, this.plugin.settings.pdfLinkBorder ? 1 : 0],
+                    C: [r / 255, g / 255, b / 255],
+                });
+
+                return formatAnnotationID(ref.objectNumber, ref.generationNumber);
             });
-
-            const annotationID = formatAnnotationID(ref.objectNumber, ref.generationNumber);
-            return annotationID;
         });
     }
 
