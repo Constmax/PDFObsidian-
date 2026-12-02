@@ -23,9 +23,9 @@ export class AnnotationWriteFileLib extends PDFPlusLibSubmodule {
     }
 
     async addTextMarkupAnnotationToSelection(subtype: TextMarkupAnnotationSubtype, colorName?: string) {
-        return this.addAnnotationToSelection(async (file, page, rects) => {
+        return this.addAnnotationToSelection(async (file, parts) => {
             const io = this.getPdfIo();
-            return await io.addTextMarkupAnnotation(file, page, rects, subtype, colorName);
+            return await io.addTextMarkupAnnotations(file, parts, subtype, colorName);
         });
     }
 
@@ -33,29 +33,52 @@ export class AnnotationWriteFileLib extends PDFPlusLibSubmodule {
      * @param dest A destination, represented either by its name (named destination) or as a DestArray (explicit destination).
      */
     async addLinkAnnotationToSelection(dest: DestArray | string) {
-        return this.addAnnotationToSelection(async (file, page, rects) => {
+        return this.addAnnotationToSelection(async (file, parts) => {
             const io = this.getPdfIo();
-            return await io.addLinkAnnotation(file, page, rects, dest);
+            return await io.addLinkAnnotations(file, parts, dest);
         });
     }
 
-    async addAnnotationToSelection(annotator: Annotator) {
+    /**
+     * Annotates the selected text. A selection across pages gets one annotation per page, all written at once.
+     * `page`, `annotationID` and `rects` in the result are those of the first page; `annotations` lists all of them.
+     */
+    async addAnnotationToSelection(annotator: MultiPageAnnotator) {
         const windowSelection = activeWindow.getSelection();
         if (!windowSelection) return null;
 
-        const pageAndSelection = this.lib.copyLink.getPageAndTextRangeFromSelection(windowSelection);
-        if (!pageAndSelection || !pageAndSelection.selection) return null;
+        const result = this.lib.copyLink.getTextRangesFromSelection(windowSelection);
+        if (!result) return null;
+        const { child, ranges } = result;
+        const file = child.file;
+        if (!file) return null;
 
-        const { page, selection: { beginIndex, beginOffset, endIndex, endOffset } } = pageAndSelection;
+        const parts: { page: number, rects: RotatedRect[] }[] = [];
+        for (const { page, beginIndex, beginOffset, endIndex, endOffset } of ranges) {
+            const pageView = child.getPage(page);
+            if (!pageView?.textLayer || !pageView.div.dataset.loaded) continue;
+            const textLayerInfo = getTextLayerInfo(pageView.textLayer);
+            if (!textLayerInfo) continue;
+            const rects = this.lib.highlight.geometry.computeMergedHighlightRects(textLayerInfo, beginIndex, beginOffset, endIndex, endOffset);
+            if (rects.length) parts.push({ page, rects });
+        }
+        if (!parts.length) return null;
 
-        const child = this.lib.getPDFViewerChildFromSelection(windowSelection);
-        if (!child) return null;
+        let annotationIDs: string[] = [];
+        try {
+            annotationIDs = await annotator(file, parts);
+        } catch (e) {
+            new Notice(`${this.plugin.manifest.name}: An error occurred while attempting to add an annotation: ${e instanceof Error ? e.message : e}`);
+            console.error(e);
+        }
 
         return {
             child,
-            file: child.file,
-            page,
-            ...await this.addAnnotationToTextRange(annotator, child, page, beginIndex, beginOffset, endIndex, endOffset)
+            file,
+            page: parts[0].page,
+            annotationID: annotationIDs[0] as string | undefined,
+            rects: parts[0].rects,
+            annotations: parts.map((part, i) => ({ ...part, annotationID: annotationIDs[i] as string | undefined })),
         };
     }
 
@@ -107,6 +130,10 @@ export interface IPdfIo {
     addHighlightAnnotation(file: TFile, pageNumber: number, rects: RotatedRect[], colorName?: string, contents?: string): Promise<string>;
     addTextMarkupAnnotation(file: TFile, pageNumber: number, rects: RotatedRect[], subtype: 'Highlight' | 'Underline' | 'Squiggly' | 'StrikeOut', colorName?: string, contents?: string): Promise<string>
     addLinkAnnotation(file: TFile, pageNumber: number, rects: RotatedRect[], dest: DestArray | string, colorName?: string, contents?: string): Promise<string>;
+    /** Like `addTextMarkupAnnotation`, but adds one annotation per part in a single write. Resolves to their IDs, in the order of `parts`. */
+    addTextMarkupAnnotations(file: TFile, parts: AnnotationPart[], subtype: TextMarkupAnnotationSubtype, colorName?: string, contents?: string): Promise<string[]>;
+    /** Like `addLinkAnnotation`, but adds one annotation per part in a single write. */
+    addLinkAnnotations(file: TFile, parts: AnnotationPart[], dest: DestArray | string): Promise<string[]>;
     deleteAnnotation(file: TFile, pageNumber: number, id: string): Promise<void>;
     getAnnotationContents(file: TFile, pageNumber: number, id: string): Promise<string | null>;
     setAnnotationContents(file: TFile, pageNumber: number, id: string, contents: string): Promise<void>;
@@ -117,3 +144,9 @@ export interface IPdfIo {
  * containing the given rectangles "grouped" using quadpoints.
  */
 export type Annotator = (file: TFile, page: number, rects: RotatedRect[]) => Promise<string>;
+
+/** The rectangles to annotate on one page (1-based page number). */
+export type AnnotationPart = { page: number, rects: RotatedRect[] };
+
+/** Adds one annotation per part and resolves to their IDs, in the order of `parts`. */
+export type MultiPageAnnotator = (file: TFile, parts: AnnotationPart[]) => Promise<string[]>;
